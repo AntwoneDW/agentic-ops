@@ -30,13 +30,46 @@ The agent:
 5. Requests application logs when additional evidence is needed.
 6. Produces a final diagnosis once sufficient evidence has been gathered.
 
+## Human-in-the-loop remediation
+
+AgenticOps separates model reasoning from operational authorization.
+
+After an incident investigation completes, the model produces a structured
+remediation proposal. Application-owned policy then classifies the proposed
+action independently of the model.
+
+State-changing operations such as configuration updates, service restarts,
+and redeployments require explicit human approval. LangGraph checkpoints the
+workflow at the approval boundary and resumes the same execution thread after
+an approval or rejection decision is supplied.
+
+The current remediation executor is intentionally simulated and does not
+modify external infrastructure.
+
 ## Architecture
 
-The current implementation intentionally uses a handwritten agent loop before
-introducing an orchestration framework.
-
-The model proposes tool calls, while the host application retains control over
-tool registration, execution, workflow limits, and returned observations.
+Incident Request
+      |
+      v
+LLM Investigation
+      |
+      +---- Service Status
+      |
+      +---- Service Logs
+      |
+      +---- RAG / Runbook Search
+      |
+      v
+Structured Remediation Proposal
+      |
+      v
+Deterministic Risk Policy
+      |
+      v
+Human Approval (privileged actions)
+      |
+      v
+Simulated Remediation
 
 ## Development
 
@@ -44,3 +77,4 @@ Install dependencies:
 
 ```bash
 uv sync
+
