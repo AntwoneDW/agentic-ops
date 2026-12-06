@@ -46,30 +46,52 @@ an approval or rejection decision is supplied.
 The current remediation executor is intentionally simulated and does not
 modify external infrastructure.
 
-## Architecture
+## Durable workflow checkpoints
 
-Incident Request
-      |
-      v
-LLM Investigation
-      |
-      +---- Service Status
-      |
-      +---- Service Logs
-      |
-      +---- RAG / Runbook Search
-      |
-      v
-Structured Remediation Proposal
-      |
-      v
-Deterministic Risk Policy
-      |
-      v
-Human Approval (privileged actions)
-      |
-      v
-Simulated Remediation
+AgenticOps persists LangGraph checkpoints to a local SQLite database.
+
+An incident workflow can pause at a human approval boundary, terminate the
+running Python process, and later resume from the persisted checkpoint using
+the same workflow thread identifier.
+
+SQLite is used for lightweight local development and demonstration. The
+checkpoint boundary is isolated from graph topology so a production persistence
+implementation such as PostgreSQL can replace it without redesigning workflow
+nodes or routing.
+
+## Architecture
+Incident
+   |
+   v
+Investigation
+   |
+   +-- Service health
+   +-- Logs
+   +-- RAG / runbook
+   |
+   v
+Structured remediation proposal
+   |
+   v
+Deterministic risk policy
+   |
+   v
+Human approval required
+   |
+   v
+interrupt()
+   |
+   v
+SQLite checkpoint
+   |
+   |  process may terminate
+   |
+   v
+Command(resume=...)
+   |
+   +-- rejected --> END
+   |
+   +-- approved --> simulated remediation --> END
 
 ## Development
 

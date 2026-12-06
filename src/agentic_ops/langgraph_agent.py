@@ -7,7 +7,12 @@ from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
-from langgraph.checkpoint.memory import InMemorySaver
+from argparse import ArgumentParser, Namespace
+from pathlib import Path
+from uuid import uuid4
+
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.types import Command, interrupt
@@ -28,6 +33,29 @@ from agentic_ops.tools import (
 )
 
 load_dotenv()
+
+"""
+CHECK POINT DATABASE SETUP
+"""
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+CHECKPOINT_DB_PATH = (
+    PROJECT_ROOT
+    / "runtime"
+    / "agentic_ops_checkpoints.sqlite3"
+)
+def ensure_runtime_directory() -> None:
+    """
+    Ensure local runtime storage exists before persistent workflow state is opened.
+    """
+
+    CHECKPOINT_DB_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+"""
+****************************
+"""
 
 class IncidentState(MessagesState):
     """
@@ -304,143 +332,344 @@ def classify_risk(
         "approval_required": decision.approval_required,
     }
 
-### THE ACTUAL PROGRAM ####
-# ToolNode executes model-requested operational tools and appends the
-# resulting ToolMessages to graph state.
-tool_node = ToolNode(available_tools)
-
-builder = StateGraph(IncidentState)
-
-builder.add_node("model", call_model)
-builder.add_node("tools", tool_node)
-builder.add_node("propose_remediation", propose_remediation)
-builder.add_node("classify_risk", classify_risk)
-builder.add_node("approval", request_approval)
-builder.add_node("execute", execute_remediation)
-builder.add_node("rejected", record_rejection)
-builder.add_node("complete", complete_without_action)
-
-builder.add_edge(START, "model")
-
-builder.add_conditional_edges(
-    "model",
-    route_after_model,
-    {
-        "tools": "tools",
-        "propose_remediation": "propose_remediation",
-    },
-)
-
-# Tool observations return to the model so investigation can continue
-# with the newly collected evidence.
-builder.add_edge("tools", "model")
-
-builder.add_edge(
-    "propose_remediation",
-    "classify_risk",
-)
-
-builder.add_conditional_edges(
-    "classify_risk",
-    route_after_risk,
-    {
-        "approval": "approval",
-        "execute": "execute",
-        "complete": "complete",
-    },
-)
-
-builder.add_conditional_edges(
-    "approval",
-    route_after_approval,
-    {
-        "execute": "execute",
-        "rejected": "rejected",
-    },
-)
-
-builder.add_edge("execute", END)
-builder.add_edge("rejected", END)
-builder.add_edge("complete", END)
-
-# In-memory checkpointing is sufficient for the current interactive demo.
-# Durable persistence can replace this implementation without changing
-# the workflow topology.
-checkpointer = InMemorySaver()
-
-graph = builder.compile(
-    checkpointer=checkpointer
-)
-
-
-def run_demo() -> None:
+def workflow_config(
+    thread_id: str,
+) -> dict:
     """
-    Run an interactive incident investigation and remediation workflow.
+    Build LangGraph configuration for a persisted incident workflow.
     """
 
-    service = "checkout"
-
-    config = {
+    return {
         "configurable": {
-            "thread_id": f"incident-{uuid4()}"
+            "thread_id": thread_id,
         }
     }
 
-    result = graph.invoke(
-        {
-            "service": service,
-            "messages": [
-                HumanMessage(
-                    content=(
-                        "Investigate the checkout service. Users are reporting "
-                        "HTTP 503 errors. Gather enough evidence to identify the "
-                        "likely cause and determine an appropriate remediation."
-                    )
-                )
-            ],
-        },
-        config=config,
-    )
-
-    print()
-    print("REMEDIATION PROPOSAL")
-    print(
-        "action:",
-        result.get("proposed_action_type"),
-    )
-    print(
-        "description:",
-        result.get("proposed_action_description"),
-    )
-    print(
-        "risk:",
-        result.get("risk_level"),
-    )
+def print_approval_request(
+    result: dict,
+) -> bool:
+    """
+    Print the pending remediation request when workflow execution is interrupted.
+    """
 
     interrupts = result.get(
         "__interrupt__",
-        []
+        [],
     )
 
-    if interrupts:
-        request = interrupts[0].value
+    if not interrupts:
+        return False
+
+    request = interrupts[0].value
+
+    print()
+    print("HUMAN APPROVAL REQUIRED")
+    print("service:", request["service"])
+    print("action:", request["action_type"])
+    print("description:", request["description"])
+    print("rationale:", request["rationale"])
+    print("risk:", request["risk_level"])
+
+    return True
+
+
+### THE ACTUAL PROGRAM ####
+# ToolNode executes model-requested operational tools and appends the
+# resulting ToolMessages to graph state.
+def build_graph(
+    checkpointer: BaseCheckpointSaver,
+):
+    """
+    Build the incident workflow against the supplied persistence boundary.
+    """
+
+    tool_node = ToolNode(
+        available_tools
+    )
+
+    builder = StateGraph(
+        IncidentState
+    )
+
+    builder.add_node(
+        "model",
+        call_model,
+    )
+
+    builder.add_node(
+        "tools",
+        tool_node,
+    )
+
+    builder.add_node(
+        "propose_remediation",
+        propose_remediation,
+    )
+
+    builder.add_node(
+        "classify_risk",
+        classify_risk,
+    )
+
+    builder.add_node(
+        "approval",
+        request_approval,
+    )
+
+    builder.add_node(
+        "execute",
+        execute_remediation,
+    )
+
+    builder.add_node(
+        "rejected",
+        record_rejection,
+    )
+
+    builder.add_node(
+        "complete",
+        complete_without_action,
+    )
+
+    builder.add_edge(
+        START,
+        "model",
+    )
+
+    builder.add_conditional_edges(
+        "model",
+        route_after_model,
+        {
+            "tools": "tools",
+            "propose_remediation": "propose_remediation",
+        },
+    )
+
+    # Tool observations return to the reasoning node so subsequent decisions
+    # incorporate evidence collected during the investigation.
+    builder.add_edge(
+        "tools",
+        "model",
+    )
+
+    builder.add_edge(
+        "propose_remediation",
+        "classify_risk",
+    )
+
+    builder.add_conditional_edges(
+        "classify_risk",
+        route_after_risk,
+        {
+            "approval": "approval",
+            "execute": "execute",
+            "complete": "complete",
+        },
+    )
+
+    builder.add_conditional_edges(
+        "approval",
+        route_after_approval,
+        {
+            "execute": "execute",
+            "rejected": "rejected",
+        },
+    )
+
+    builder.add_edge(
+        "execute",
+        END,
+    )
+
+    builder.add_edge(
+        "rejected",
+        END,
+    )
+
+    builder.add_edge(
+        "complete",
+        END,
+    )
+
+    return builder.compile(
+        checkpointer=checkpointer
+    )
+
+def start_workflow(
+    requested_thread_id: str | None = None,
+) -> None:
+    """
+    Start a new incident workflow and persist state at any approval boundary.
+    """
+
+    ensure_runtime_directory()
+
+    thread_id = (
+        requested_thread_id
+        or f"incident-{uuid4()}"
+    )
+
+    config = workflow_config(
+        thread_id
+    )
+
+    print("STARTING INCIDENT WORKFLOW")
+    print("thread id:", thread_id)
+
+    with SqliteSaver.from_conn_string(
+        str(CHECKPOINT_DB_PATH)
+    ) as checkpointer:
+
+        graph = build_graph(
+            checkpointer
+        )
+
+        result = graph.invoke(
+            {
+                "service": "checkout",
+                "messages": [
+                    HumanMessage(
+                        content=(
+                            "Investigate the checkout service. "
+                            "Users are reporting HTTP 503 errors. "
+                            "Gather enough evidence to identify the likely cause "
+                            "and determine an appropriate remediation."
+                        )
+                    )
+                ],
+            },
+            config=config,
+        )
 
         print()
-        print("HUMAN APPROVAL REQUIRED")
-        print("service:", request["service"])
-        print("action:", request["action_type"])
-        print("description:", request["description"])
-        print("rationale:", request["rationale"])
-        print("risk:", request["risk_level"])
+        print("REMEDIATION PROPOSAL")
+        print(
+            "action:",
+            result.get(
+                "proposed_action_type"
+            ),
+        )
+        print(
+            "description:",
+            result.get(
+                "proposed_action_description"
+            ),
+        )
+        print(
+            "risk:",
+            result.get(
+                "risk_level"
+            ),
+        )
 
-        decision = input(
-            "\nApprove remediation? [y/N]: "
-        ).strip().lower()
+        interrupted = print_approval_request(
+            result
+        )
 
-        approved = decision in {
-            "y",
-            "yes",
-        }
+        if interrupted:
+            print()
+            print("WORKFLOW CHECKPOINTED")
+            print(
+                "Resume this workflow with thread id:",
+                thread_id,
+            )
+            return
+
+        print()
+        print("WORKFLOW RESULT")
+        print(
+            result["remediation_result"]
+        )
+
+def parse_args() -> Namespace:
+    """
+    Parse commands for starting and resuming persisted incident workflows.
+    """
+
+    parser = ArgumentParser(
+        description=(
+            "Run the AgenticOps incident investigation workflow."
+        )
+    )
+
+    commands = parser.add_subparsers(
+        dest="command",
+        required=True,
+    )
+
+    start_parser = commands.add_parser(
+        "start",
+        help="Start a new incident investigation.",
+    )
+
+    start_parser.add_argument(
+        "--thread-id",
+        help=(
+            "Optional workflow identifier. "
+            "A unique identifier is generated when omitted."
+        ),
+    )
+
+    resume_parser = commands.add_parser(
+        "resume",
+        help="Resume a workflow waiting for remediation approval.",
+    )
+
+    resume_parser.add_argument(
+        "--thread-id",
+        required=True,
+        help="Persisted workflow identifier.",
+    )
+
+    resume_parser.add_argument(
+        "--decision",
+        required=True,
+        choices=[
+            "approve",
+            "reject",
+        ],
+        help="Human decision for the pending remediation.",
+    )
+
+    return parser.parse_args()
+
+def resume_workflow(
+    thread_id: str,
+    approved: bool,
+) -> None:
+    """
+    Resume a persisted workflow with an external approval decision.
+    """
+
+    ensure_runtime_directory()
+
+    config = workflow_config(
+        thread_id
+    )
+
+    with SqliteSaver.from_conn_string(
+        str(CHECKPOINT_DB_PATH)
+    ) as checkpointer:
+
+        graph = build_graph(
+            checkpointer
+        )
+
+        snapshot = graph.get_state(
+            config
+        )
+
+        if not snapshot.interrupts:
+            raise RuntimeError(
+                f"No pending approval exists for thread '{thread_id}'."
+            )
+
+        print("RESUMING INCIDENT WORKFLOW")
+        print("thread id:", thread_id)
+        print(
+            "decision:",
+            "approved" if approved else "rejected",
+        )
 
         result = graph.invoke(
             Command(
@@ -449,13 +678,30 @@ def run_demo() -> None:
             config=config,
         )
 
-    print()
-    print("WORKFLOW RESULT")
-    print(
-        result["remediation_result"]
+        print()
+        print("WORKFLOW RESULT")
+        print(
+            result["remediation_result"]
+        )
+
+def main() -> None:
+    """
+    Dispatch the requested workflow operation.
+    """
+
+    args = parse_args()
+
+    if args.command == "start":
+        start_workflow(
+            requested_thread_id=args.thread_id
+        )
+        return
+
+    resume_workflow(
+        thread_id=args.thread_id,
+        approved=args.decision == "approve",
     )
 
 
 if __name__ == "__main__":
-    print("RUNNING DEMO")
-    run_demo()
+    main()
