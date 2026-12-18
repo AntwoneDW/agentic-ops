@@ -31,6 +31,19 @@ from agentic_ops.tools import (
     get_service_logs,
     get_service_status,
 )
+from agentic_ops.simulation import (
+    OperationalState,
+    OperationalObservation,
+    SimulationScenario,
+    apply_simulated_action,
+    create_operational_state,
+    observe_operational_state,
+)
+
+from agentic_ops.verification import (
+    VerificationResult,
+    verify_recovery,
+)
 
 load_dotenv()
 
@@ -57,11 +70,22 @@ def ensure_runtime_directory() -> None:
 ****************************
 """
 
+"""
+Workflow state carried across investigation, approval, and remediation.
+"""
 class IncidentState(MessagesState):
-    """
-    Workflow state carried across investigation, approval, and remediation.
-    """
 
+    # Existing incident and remediation fields remain unchanged.
+
+    operational_state: OperationalState
+
+    post_remediation_observation: NotRequired[
+        OperationalObservation
+    ]
+
+    verification_result: NotRequired[
+        VerificationResult
+    ]
     service: str
 
     proposed_action_type: NotRequired[RemediationActionType]
@@ -165,7 +189,14 @@ def record_rejection(
         "remediation_result": (
             f"Remediation rejected. No action was executed against "
             f"service '{state['service']}'."
-        )
+        ),
+        "verification_result": {
+            "status": "not_applicable",
+            "reason": (
+                "Remediation was rejected; "
+                "no operational change was performed."
+            ),
+        },
     }
 
 def complete_without_action(
@@ -179,7 +210,13 @@ def complete_without_action(
         "remediation_result": (
             f"Investigation completed for service '{state['service']}' "
             "without a remediation action."
-        )
+        ),
+        "verification_result": {
+            "status": "not_applicable",
+            "reason": (
+                "No remediation was proposed for execution."
+            ),
+        },
     }
 
 def route_after_model(
@@ -253,29 +290,68 @@ def request_approval(
         "approved": bool(approved)
     }
 
+# execute_remediation:
+# Execute an authorized remediation and record its effect on the
+# simulated operational environment.
+#
+# in:  incident state containing the remediation and approval decision.
+# out: execution result and updated operational state.
 def execute_remediation(
     state: IncidentState,
 ) -> dict:
-    """
-    Execute the simulated remediation after policy and approval checks succeed.
-    """
+
+    action_type = state["proposed_action_type"]
+
+    # Reevaluate policy at the execution boundary rather than
+    # relying exclusively on previously calculated state.
+    decision = classify_remediation(action_type)
 
     if (
-        state.get("approval_required")
-        and not state.get("approved")
+        decision.approval_required
+        and state.get("approved") is not True
     ):
-        raise RuntimeError(
-            "Privileged remediation cannot execute without approval."
+        raise PermissionError(
+            "Remediation requires explicit human approval."
         )
 
     result = execute_simulated_remediation(
         service=state["service"],
-        action_type=state["proposed_action_type"],
+        action_type=action_type,
         description=state["proposed_action_description"],
     )
 
+    updated_operational_state = apply_simulated_action(
+        current=state["operational_state"],
+        action_type=action_type,
+    )
+
     return {
-        "remediation_result": result
+        "remediation_result": result,
+        "operational_state": updated_operational_state,
+    }
+
+
+# verify_remediation:
+# Evaluate service conditions following remediation and record
+# whether the original incident has been resolved.
+#
+# in:  incident state following remediation execution.
+# out: operational observation and verification result.
+def verify_remediation(
+    state: IncidentState,
+) -> dict:
+
+    observation = observe_operational_state(
+        state["operational_state"]
+    )
+
+    verification = verify_recovery(
+        observation
+    )
+
+    return {
+        "post_remediation_observation": observation,
+        "verification_result": verification,
     }
 
 def route_after_approval(
@@ -342,7 +418,8 @@ def workflow_config(
     return {
         "configurable": {
             "thread_id": thread_id,
-        }
+        },
+        "recursion_limit": 25,
     }
 
 def print_approval_request(
@@ -435,7 +512,10 @@ def build_graph(
         START,
         "model",
     )
-
+    builder.add_node(
+        "verify",
+        verify_remediation,
+    )
     builder.add_conditional_edges(
         "model",
         route_after_model,
@@ -476,10 +556,11 @@ def build_graph(
         },
     )
 
-    builder.add_edge(
-        "execute",
-        END,
-    )
+    # Remediation execution is followed by an independent
+    # evaluation of the resulting operational condition.
+    builder.add_edge("execute", "verify")
+
+    builder.add_edge("verify", END)
 
     builder.add_edge(
         "rejected",
@@ -497,6 +578,7 @@ def build_graph(
 
 def start_workflow(
     requested_thread_id: str | None = None,
+    scenario: SimulationScenario = "recoverable",
 ) -> None:
     """
     Start a new incident workflow and persist state at any approval boundary.
@@ -522,6 +604,40 @@ def start_workflow(
 
         graph = build_graph(
             checkpointer
+        )
+
+        operational_state = create_operational_state(
+            service="checkout",
+            scenario=scenario,
+        )
+
+        existing_checkpoint = checkpointer.get_tuple(config)
+
+        if existing_checkpoint is not None:
+            raise ValueError(
+                f"Workflow thread '{thread_id}' already exists. "
+                "Resume the existing workflow or use a new identifier."
+            )
+
+        # And add the operational state to your initial graph input
+        result = graph.invoke(
+            {
+                "service": "checkout",
+
+                "operational_state": operational_state,
+
+                "messages": [
+                    HumanMessage(
+                        content=(
+                            "Investigate the checkout service. "
+                            "Users are reporting HTTP 503 errors. "
+                            "Gather sufficient operational evidence "
+                            "and propose an appropriate remediation."
+                        )
+                    )
+                ],
+            },
+            config=config,
         )
 
         result = graph.invoke(
@@ -580,6 +696,7 @@ def start_workflow(
         print(
             result["remediation_result"]
         )
+        print_workflow_result(result)
 
 def parse_args() -> Namespace:
     """
@@ -600,6 +717,16 @@ def parse_args() -> Namespace:
     start_parser = commands.add_parser(
         "start",
         help="Start a new incident investigation.",
+    )
+
+    start_parser.add_argument(
+        "--scenario",
+        choices=[
+            "recoverable",
+            "persistent_failure",
+        ],
+        default="recoverable",
+        help="Operational simulation scenario.",
     )
 
     start_parser.add_argument(
@@ -640,7 +767,7 @@ def resume_workflow(
     """
     Resume a persisted workflow with an external approval decision.
     """
-
+    print(" workflow resume thread_id:", thread_id)
     ensure_runtime_directory()
 
     config = workflow_config(
@@ -682,6 +809,48 @@ def resume_workflow(
         print("WORKFLOW RESULT")
         print(
             result["remediation_result"]
+        )
+        print_workflow_result(result)
+
+# print_workflow_result:
+# Render the terminal remediation and verification outcome.
+#
+# in: completed workflow state.
+def print_workflow_result(
+    result: dict,
+) -> None:
+
+    print()
+    print("WORKFLOW RESULT")
+
+    remediation = result.get("remediation_result")
+
+    if remediation:
+        print("remediation:", remediation)
+
+    verification = result.get("verification_result")
+
+    if verification:
+        print()
+        print("VERIFICATION")
+        print("status:", verification["status"])
+        print("reason:", verification["reason"])
+
+    observation = result.get(
+        "post_remediation_observation"
+    )
+
+    if observation:
+        print()
+        print("POST-REMEDIATION SERVICE STATUS")
+        print("service:", observation["service"])
+        print("health:", observation["health"])
+        print("HTTP status:", observation["http_status"])
+
+        print(
+            "healthy instances:",
+            f"{observation['healthy_instances']}/"
+            f"{observation['total_instances']}",
         )
 
 def main() -> None:

@@ -52,7 +52,7 @@ AgenticOps persists LangGraph checkpoints to a local SQLite database.
 
 An incident workflow can pause at a human approval boundary, terminate the
 running Python process, and later resume from the persisted checkpoint using
-the same workflow thread identifier.
+the same workflow thread identifier. Post remediation, the remedie'd state is verified. 
 
 SQLite is used for lightweight local development and demonstration. The
 checkpoint boundary is isolated from graph topology so a production persistence
