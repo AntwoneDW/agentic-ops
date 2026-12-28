@@ -93,6 +93,31 @@ Command(resume=...)
    |
    +-- approved --> simulated remediation --> END
 
+## Model Context Protocol integration
+
+AgenticOps exposes selected operational capabilities through
+a dedicated MCP server.
+
+Service log retrieval is implemented as a read-only MCP tool
+and consumed through a client adapter within the LangGraph
+investigation workflow.
+
+The MCP server runs in a separate local process using stdio
+transport. The existing model-facing tool contract remains
+independent of the underlying transport implementation.
+
+Privileged remediation operations remain within the
+application-controlled policy and authorization boundary.
+
+### MCP demonstration
+
+Run the standalone demonstration to inspect advertised tool
+schemas and retrieve service logs without invoking an LLM.
+
+    uv run python -m agentic_ops.mcp_demo
+
+The current integration uses the official MCP Python SDK v2.
+
 ## Development
 
 Install dependencies:

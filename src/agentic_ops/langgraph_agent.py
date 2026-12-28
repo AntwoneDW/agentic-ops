@@ -45,6 +45,10 @@ from agentic_ops.verification import (
     verify_recovery,
 )
 
+from agentic_ops.mcp_client import (
+    retrieve_service_logs_sync,
+)
+
 load_dotenv()
 
 """
@@ -78,7 +82,6 @@ class IncidentState(MessagesState):
     # Existing incident and remediation fields remain unchanged.
 
     operational_state: OperationalState
-
     post_remediation_observation: NotRequired[
         OperationalObservation
     ]
@@ -122,12 +125,22 @@ def service_status_tool(service: str) -> dict:
     return asdict(get_service_status(service))
 
 
+# service_logs_tool:
+# Retrieve operational logs through the MCP integration boundary
+# while preserving the model-facing tool contract.
+#
+# in:  service identifier.
+# out: structured service log information.
 @tool("get_service_logs")
-def service_logs_tool(service: str) -> dict:
-    """
-    Return recent application log entries for an application service.
-    """
-    return asdict(get_service_logs(service))
+def service_logs_tool(
+    service: str,
+) -> dict:
+
+    """Return recent application logs for the specified service."""
+
+    return retrieve_service_logs_sync(
+        service
+    )
 
 
 available_tools = [
@@ -611,6 +624,14 @@ def start_workflow(
             scenario=scenario,
         )
 
+        # Capture the current simulated deployment configuration without
+        # exposing configuration values or credentials to the reasoning model.
+        configuration_status = (
+            "present"
+            if operational_state["payment_configuration_present"]
+            else "missing"
+        )
+
         existing_checkpoint = checkpointer.get_tuple(config)
 
         if existing_checkpoint is not None:
@@ -631,25 +652,10 @@ def start_workflow(
                         content=(
                             "Investigate the checkout service. "
                             "Users are reporting HTTP 503 errors. "
+                            "The simulated deployment configuration inspection "
+                            f"confirmed that PAYMENT_API_URL is {configuration_status}. "
                             "Gather sufficient operational evidence "
                             "and propose an appropriate remediation."
-                        )
-                    )
-                ],
-            },
-            config=config,
-        )
-
-        result = graph.invoke(
-            {
-                "service": "checkout",
-                "messages": [
-                    HumanMessage(
-                        content=(
-                            "Investigate the checkout service. "
-                            "Users are reporting HTTP 503 errors. "
-                            "Gather enough evidence to identify the likely cause "
-                            "and determine an appropriate remediation."
                         )
                     )
                 ],
@@ -862,7 +868,8 @@ def main() -> None:
 
     if args.command == "start":
         start_workflow(
-            requested_thread_id=args.thread_id
+            requested_thread_id=args.thread_id,
+            scenario=args.scenario,
         )
         return
 
